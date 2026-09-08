@@ -1,26 +1,20 @@
 /*
    Shows when the CPU is in sleep mode (LED off) and active (LED on).
-   Please not that the CPU is not put to deep sleep for schedule times
-   shorter than 1 second. For these, it uses SLEEP_MODE_IDLE.
 
-   You will notice, that it's not on in full brightness because
-   the CPU is sleeping shortly almost all the time when it is set
-   to SLEEP_MODE_IDLE. In that case, it wakes up on every timer tick
-   what is every around 1 ms. It also wakes up on all kinds of other
-   interrupts (see CPU description for more details).
-
-   It can further be seen, that it's not off for the whole time it's
-   set to be in deep sleep. That is because only part of the schedule
-   time is in deep sleep. About one second before a schedule callback,
-   it wakes up to handle that callback.
+   Waits shorter than 2 ms are not slept at all, the scheduler just yields
+   (see BUFFER_TIME_MS). Waits up to DEEP_SLEEP_THRESHOLD_MS use light sleep,
+   which keeps RAM and the program state. Longer waits use deep sleep, which
+   restarts the chip on wake up, so setup() runs again for those.
 */
 
 #define AWAKE_INDICATION_PIN LED_BUILTIN
 #include <DeepSleepScheduler.h>
 
+void allowCpuToSleep();
+
 void keepCpuOn() {
   // As many times as aquireNoSleepLock() is called, we also need
-  // to call releaseNoSleepLock() to let the CPU fall into deep sleep
+  // to call releaseNoSleepLock() to let the CPU fall into sleep
   // again.
   scheduler.acquireNoSleepLock();
   scheduler.scheduleDelayed(allowCpuToSleep, 3000);
@@ -38,4 +32,3 @@ void setup() {
 void loop() {
   scheduler.execute();
 }
-

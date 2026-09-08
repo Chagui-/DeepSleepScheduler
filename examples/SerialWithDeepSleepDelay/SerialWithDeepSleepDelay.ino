@@ -12,8 +12,8 @@ void printMillis() {
   Serial.print(F(", scheduler.getMillis(): "));
   Serial.println(scheduler.getMillis());
 
-  // If you use around 1 second or less, millis() and scheduler.getMillis()
-  // will be equal because the CPU is not put to SLEEP_MODE_PWR_DOWN in that case.
+  // scheduler.getMillis() keeps running across deep sleep, millis() restarts
+  // from 0 on every deep sleep wake up because the chip is restarted.
   scheduler.scheduleDelayed(printMillis, 2000);
 }
 

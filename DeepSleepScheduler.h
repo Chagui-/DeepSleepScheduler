@@ -17,15 +17,22 @@
   This file is part of the DeepSleepScheduler library for Arduino.
   Definition and code are in the header file in order to allow the user to configure the library by using defines.
 
+  This fork supports ESP32 only. The AVR and ESP8266 back ends have been removed.
+
   The following options are available:
   - #define LIBCALL_DEEP_SLEEP_SCHEDULER: This h file can only be included once within a project as it also contains the implementation.
     To use it in multiple files, define LIBCALL_DEEP_SLEEP_SCHEDULER before all include statements except one.
   All following options are to be set before the include where no LIBCALL_DEEP_SLEEP_SCHEDULER is defined.
   - #define SLEEP_DELAY: Prevent the CPU from entering sleep for the specified amount of milli seconds after finishing the previous task.
-  - #define SUPERVISION_CALLBACK: Allows to specify a callback Runnable to be called when a task runs too long. When
-    the callback returns, the CPU is restarted after 15 ms by the watchdog. The callback method is called directly
-    from the watchdog interrupt. This means that e.g. delay() does not work.
-  - #define SUPERVISION_CALLBACK_TIMEOUT: Specify the timeout of the callback on AVR until the watchdog resets the CPU. Defaults to WDTO_1S.
+  - #define DEEP_SLEEP_THRESHOLD_MS: Sleeps longer than this use deep sleep (which restarts the chip on wake up),
+    shorter ones use light sleep (which keeps RAM and the program state). Defaults to 60000.
+  - #define SUPERVISION_CALLBACK: Allows to specify a callback Runnable to be called when a task runs too long.
+    The callback is dispatched from the esp_timer task, not from an interrupt, so delay() and flash access are
+    allowed. When the callback returns, the CPU is restarted by ESP_ERROR_CHECK().
+  - #define ESP_DEEP_SLEEP_FOR_INFINITE_SLEEP: When the queue is empty, enter deep sleep instead of light sleep.
+    Recommended for battery powered devices: without it, an empty queue keeps the CPU in light sleep (~0.8 mA)
+    instead of deep sleep (~10 uA). Only enable it if you can restore your state after the restart, e.g. from
+    RTC memory in the callback set by setBeforeSleepCallback().
   - #define AWAKE_INDICATION_PIN: Show on a LED if the CPU is active or in sleep mode. HIGH = active, LOW = sleeping.
 */
 
@@ -36,13 +43,11 @@
 // Definition (usually in H file)
 // -------------------------------------------------------------------------------------------------
 #include <Arduino.h>
+#include <new>
 #include "DeepSleepScheduler_esp_includes.h"
 
-#define BUFFER_TIME 2
-#define NOT_USED 255
-
 enum TaskTimeout {
-  TIMEOUT_15Ms,
+  TIMEOUT_15MS,
   TIMEOUT_30MS,
   TIMEOUT_60MS,
   TIMEOUT_120MS,
@@ -54,12 +59,15 @@ enum TaskTimeout {
   TIMEOUT_8S,
   NO_SUPERVISION
 };
+// deprecated spelling of TIMEOUT_15MS, kept for backwards compatibility
+#define TIMEOUT_15Ms TIMEOUT_15MS
 
 /**
   Extend from Runnable in order to have the run() method run by the scheduler.
 */
 class Runnable {
   public:
+    virtual ~Runnable() {}
     virtual void run() = 0;
 };
 
@@ -67,8 +75,7 @@ class Scheduler {
   public:
     enum SleepMethod {
       LIGHT_SLEEP,
-      DEEP_SLEEP,
-      HYBERNATION
+      DEEP_SLEEP
     };
     class Task {
       public:
@@ -83,12 +90,23 @@ class Scheduler {
             ((RunnableTask*)this)->runnable->run();
           }
         }
-        bool equalCallback(Task *task) {
+        bool equalCallback(const Task *task) const {
           // do in base class to prevent virtual method
           if (isCallbackTask) {
-            return task->isCallbackTask && ((CallbackTask*)task)->callback == ((CallbackTask*)this)->callback;
+            return task->isCallbackTask && ((const CallbackTask*)task)->callback == ((const CallbackTask*)this)->callback;
           } else {
-            return !task->isCallbackTask && ((RunnableTask*)task)->runnable == ((RunnableTask*)this)->runnable;
+            return !task->isCallbackTask && ((const RunnableTask*)task)->runnable == ((const RunnableTask*)this)->runnable;
+          }
+        }
+        /**
+          Deletes task through a pointer to its actual type. Task has no virtual destructor
+          (to avoid a vtable), so "delete (Task*)derived" would be undefined behaviour.
+        */
+        static void destroy(Task *task) {
+          if (task->isCallbackTask) {
+            delete (CallbackTask*)task;
+          } else {
+            delete (RunnableTask*)task;
           }
         }
         const uint64_t scheduledUptimeMillis;
@@ -96,93 +114,104 @@ class Scheduler {
         // Therefore, we use this variable to detect which Task type it is.
         const bool isCallbackTask;
         Task *next;
+        /**
+          Identifier of the task, stored by reference and never copied. It must stay valid
+          for as long as the task is queued, so pass a string literal or another string with
+          static storage duration. Never NULL when the default value is used.
+        */
         const char *task_id;
     };
+
+    /*
+      All schedule methods return true if the task was queued and false if the memory
+      allocation for it failed. The schedule is dropped in that case, it is not executed.
+
+      task_id is stored by reference and not copied, see Task::task_id.
+
+      NOTE: the schedule and remove methods allocate and free memory, which is not
+      allowed in an interrupt handler on ESP32. Call them from a task only. To react to
+      an interrupt, set a volatile flag in the handler and check it from a task, see
+      the ScheduleFromInterrupt example. The queue itself is guarded by a spinlock, so
+      it is safe to use the scheduler from more than one task and from both cores.
+    */
+
     /**
       Schedule the callback method as soon as possible but after other tasks
       that are to be scheduled immediately and are in the queue already.
       @param callback: the method to be called on the main thread
     */
-    void schedule(void (*callback)(), const char *task_id);
+    bool schedule(void (*callback)(), const char *task_id = "");
     /**
       Schedule the Runnable as soon as possible but after other tasks
       that are to be scheduled immediately and are in the queue already.
       @param runnable: the Runnable on which the run() method will be called on the main thread
     */
-    void schedule(Runnable *runnable, const char *task_id);
+    bool schedule(Runnable *runnable, const char *task_id = "");
 
     /**
       Schedule the callback method as soon as possible and remove all other
-      tasks with the same callback. This is useful if you call it
-      from an interrupt and want one execution only even if the interrupt triggers
-      multiple times.
+      tasks with the same callback. This is useful if a trigger may fire multiple
+      times and you want one execution only.
       @param callback: the method to be called on the main thread
     */
-    void scheduleOnce(void (*callback)(), const char *task_id);
+    bool scheduleOnce(void (*callback)(), const char *task_id = "");
     /**
       Schedule the Runnable as soon as possible and remove all other
-      tasks with the same Runnable. This is useful if you call it
-      from an interrupt and want one execution only even if the interrupt triggers
-      multiple times.
+      tasks with the same Runnable. This is useful if a trigger may fire multiple
+      times and you want one execution only.
       @param runnable: the Runnable on which the run() method will be called on the main thread
     */
-    void scheduleOnce(Runnable *runnable, const char *task_id);
+    bool scheduleOnce(Runnable *runnable, const char *task_id = "");
 
     /**
       Schedule the callback after delayMillis milliseconds.
       @param callback: the method to be called on the main thread
       @param delayMillis: the time to wait in milliseconds until the callback shall be made
     */
-    void scheduleDelayed(void (*callback)(), uint64_t delayMillis, const char *task_id);
+    bool scheduleDelayed(void (*callback)(), uint64_t delayMillis, const char *task_id = "");
     /**
       Schedule the callback after delayMillis milliseconds.
       @param runnable: the Runnable on which the run() method will be called on the main thread
       @param delayMillis: the time to wait in milliseconds until the callback shall be made
     */
-    void scheduleDelayed(Runnable *runnable, uint64_t delayMillis, const char *task_id);
+    bool scheduleDelayed(Runnable *runnable, uint64_t delayMillis, const char *task_id = "");
 
     /**
-      Schedule the callback uptimeMillis milliseconds after the device was started.
-      Please be aware that uptimeMillis is stopped when no task is pending. In this case,
-      the CPU may only wake up on an external interrupt.
+      Schedule the callback when getMillis() reaches uptimeMillis.
       @param callback: the method to be called on the main thread
-      @param uptimeMillis: the time in milliseconds since the device was started
-                           to schedule the callback.
+      @param uptimeMillis: the value of getMillis() at which the callback shall be made
     */
-    void scheduleAt(void (*callback)(), uint64_t uptimeMillis, const char *task_id);
+    bool scheduleAt(void (*callback)(), uint64_t uptimeMillis, const char *task_id = "");
     /**
-      Schedule the callback uptimeMillis milliseconds after the device was started.
-      Please be aware that uptimeMillis is stopped when no task is pending. In this case,
-      the CPU may only wake up on an external interrupt.
+      Schedule the callback when getMillis() reaches uptimeMillis.
       @param runnable: the Runnable on which the run() method will be called on the main thread
-      @param uptimeMillis: the time in milliseconds since the device was started
-                           to schedule the callback.
+      @param uptimeMillis: the value of getMillis() at which the callback shall be made
     */
-    void scheduleAt(Runnable *runnable, uint64_t uptimeMillis, const char *task_id);
+    bool scheduleAt(Runnable *runnable, uint64_t uptimeMillis, const char *task_id = "");
 
     /**
       Schedule the callback method as next task even if other tasks are in the queue already.
       @param callback: the method to be called on the main thread
     */
-    void scheduleAtFrontOfQueue(void (*callback)(), const char *task_id);
+    bool scheduleAtFrontOfQueue(void (*callback)(), const char *task_id = "");
     /**
       Schedule the callback method as next task even if other tasks are in the queue already.
       @param runnable: the Runnable on which the run() method will be called on the main thread
     */
-    void scheduleAtFrontOfQueue(Runnable *runnable, const char *task_id);
+    bool scheduleAtFrontOfQueue(Runnable *runnable, const char *task_id = "");
 
     /**
       Check if this callback is scheduled at least once already.
-      This method can be called in an interrupt but bear in mind, that it loops through
-      the run queue until it finds it or reaches the end.
+      This method allocates nothing and may be called from an interrupt, but bear in
+      mind that it loops through the run queue until it finds it or reaches the end.
       @param callback: callback to check
     */
     bool isScheduled(void (*callback)()) const;
 
     /**
       Check if this runnable is scheduled at least once already.
-      This method can be called in an interrupt but bear in mind, that it loops through
-      the run queue until it finds it or reaches the end.
+      This method allocates nothing and may be called from an interrupt, but bear in
+      mind that it loops through the run queue until it finds it or reaches the end.
       @param runnable: Runnable to check
     */
     bool isScheduled(Runnable *runnable) const;
@@ -194,7 +223,7 @@ class Scheduler {
     uint64_t getScheduleTimeOfCurrentTask() const;
 
     /**
-      Cancel all schedules.
+      Cancel all schedules. The currently running task is not affected.
     */
     void removeAllTasks();
     /**
@@ -210,7 +239,8 @@ class Scheduler {
 
     /**
       Acquire a lock to prevent the CPU from entering sleep.
-      acquireNoSleepLock() supports up to 255 locks.
+      acquireNoSleepLock() supports up to 255 locks. Further calls are ignored
+      (the count saturates) so that the CPU never starts sleeping unexpectedly.
       You need to call releaseNoSleepLock() the same amount of times
       to allow the CPU to enter sleep again.
     */
@@ -230,6 +260,8 @@ class Scheduler {
 
     /**
       Returns the queue of tasks to execute as a linked list.
+      Only call this from the main thread (e.g. from a task or from the callback
+      set by setBeforeSleepCallback()), the list is not locked while you walk it.
     */
     Task* getTaskQueue() {
       return first;
@@ -256,17 +288,11 @@ class Scheduler {
     uint64_t getMillis() const;
 
 #ifdef SUPERVISION_CALLBACK
-#ifdef ESP8266
-#error "SUPERVISION_CALLBACK not supported for ESP8266"
-#endif
     /**
       Sets the runnable to be called when the task supervision detects a task that runs too long.
-      The run() method will be called from the watchdog interrupt what means, that
-      e.g. the method delay() does not work.
-      On AVR, when run() returns, the CPU will be restarted after 15ms.
-      On ESP32, the interrupt service routine as a whole has a time limit and calls
-      abort() when returning from this method.
-      See description of SUPERVISION_CALLBACK and SUPERVISION_CALLBACK_TIMEOUT.
+      The run() method is dispatched from the esp_timer task, so unlike in an interrupt handler
+      delay() and flash access are allowed. When run() returns, ESP_ERROR_CHECK() restarts the CPU.
+      See description of SUPERVISION_CALLBACK.
       @param runnable: instance of Runnable where the run() method is called
     */
     void setSupervisionCallback(Runnable *runnable) {
@@ -301,13 +327,27 @@ class Scheduler {
     };
 
     /**
+      Sleep times shorter than this use IDLE instead of a real sleep.
+    */
+    static const uint64_t BUFFER_TIME_MS = 2;
+
+    /**
       controls if sleep is done, 0 does sleep
     */
     byte noSleepLocksCount;
 
     void insertTask(Task *task);
     void insertTaskAndRemoveExisting(Task *newTask);
-    void deleteTask(Task *taskToDelete, Task *previousTask);
+    bool isTaskScheduled(const Task *reference) const;
+    void removeMatchingTasks(const Task *reference);
+
+    // The following three helpers must be called while holding the lock. They never
+    // free memory: unlinkMatchingTasks() returns the removed tasks as a linked list so
+    // that the caller can destroyList() them after unlock(). Calling free() (and thus
+    // delete) inside a critical section can block and is not allowed on ESP32.
+    void insertTaskLocked(Task *newTask);
+    Task *unlinkMatchingTasks(const Task *reference);
+    static void destroyList(Task *list);
 
   private:
     enum SleepMode {
@@ -349,12 +389,8 @@ class Scheduler {
     // void taskWdtReset();
     // void taskWdtDisable();
     // void sleepIfRequired();
-    //
-    // // only used by AVR as the watchdog timer is used
-    // bool isWakeupByOtherInterrupt();
-    //
-    // // only used for AVR
-    // void wdtEnableInterrupt();
+    // void lock() const;
+    // void unlock() const;
 #include "DeepSleepScheduler_esp_definition.h"
 };
 
@@ -386,324 +422,312 @@ Scheduler::Scheduler() {
   init();
 }
 
-void Scheduler::schedule(void (*callback)(), const char *task_id) {
-  Task *newTask = new CallbackTask(callback, getMillis(), task_id);
+bool Scheduler::schedule(void (*callback)(), const char *task_id) {
+  Task *newTask = new (std::nothrow) CallbackTask(callback, getMillis(), task_id);
+  if (newTask == NULL) {
+    return false;
+  }
   insertTask(newTask);
+  return true;
 }
 
-void Scheduler::schedule(Runnable *runnable, const char *task_id) {
-  Task *newTask = new RunnableTask(runnable, getMillis(), task_id);
+bool Scheduler::schedule(Runnable *runnable, const char *task_id) {
+  Task *newTask = new (std::nothrow) RunnableTask(runnable, getMillis(), task_id);
+  if (newTask == NULL) {
+    return false;
+  }
   insertTask(newTask);
+  return true;
 }
 
-void Scheduler::scheduleOnce(void (*callback)(), const char *task_id) {
-  Task *newTask = new CallbackTask(callback, getMillis(), task_id);
+bool Scheduler::scheduleOnce(void (*callback)(), const char *task_id) {
+  Task *newTask = new (std::nothrow) CallbackTask(callback, getMillis(), task_id);
+  if (newTask == NULL) {
+    return false;
+  }
   insertTaskAndRemoveExisting(newTask);
+  return true;
 }
 
-void Scheduler::scheduleOnce(Runnable *runnable, const char *task_id) {
-  Task *newTask = new RunnableTask(runnable, getMillis(), task_id);
+bool Scheduler::scheduleOnce(Runnable *runnable, const char *task_id) {
+  Task *newTask = new (std::nothrow) RunnableTask(runnable, getMillis(), task_id);
+  if (newTask == NULL) {
+    return false;
+  }
   insertTaskAndRemoveExisting(newTask);
+  return true;
 }
 
-void Scheduler::scheduleDelayed(void (*callback)(), uint64_t delayMillis, const char *task_id) {
-  Task *newTask = new CallbackTask(callback, getMillis() + delayMillis, task_id);
+bool Scheduler::scheduleDelayed(void (*callback)(), uint64_t delayMillis, const char *task_id) {
+  Task *newTask = new (std::nothrow) CallbackTask(callback, getMillis() + delayMillis, task_id);
+  if (newTask == NULL) {
+    return false;
+  }
   insertTask(newTask);
+  return true;
 }
 
-void Scheduler::scheduleDelayed(Runnable *runnable, uint64_t delayMillis, const char *task_id) {
-  Task *newTask = new RunnableTask(runnable, getMillis() + delayMillis, task_id);
+bool Scheduler::scheduleDelayed(Runnable *runnable, uint64_t delayMillis, const char *task_id) {
+  Task *newTask = new (std::nothrow) RunnableTask(runnable, getMillis() + delayMillis, task_id);
+  if (newTask == NULL) {
+    return false;
+  }
   insertTask(newTask);
+  return true;
 }
 
-void Scheduler::scheduleAt(void (*callback)(), uint64_t uptimeMillis, const char *task_id) {
-  Task *newTask = new CallbackTask(callback, uptimeMillis, task_id);
+bool Scheduler::scheduleAt(void (*callback)(), uint64_t uptimeMillis, const char *task_id) {
+  Task *newTask = new (std::nothrow) CallbackTask(callback, uptimeMillis, task_id);
+  if (newTask == NULL) {
+    return false;
+  }
   insertTask(newTask);
+  return true;
 }
 
-void Scheduler::scheduleAt(Runnable *runnable, uint64_t uptimeMillis, const char *task_id) {
-  Task *newTask = new RunnableTask(runnable, uptimeMillis, task_id);
+bool Scheduler::scheduleAt(Runnable *runnable, uint64_t uptimeMillis, const char *task_id) {
+  Task *newTask = new (std::nothrow) RunnableTask(runnable, uptimeMillis, task_id);
+  if (newTask == NULL) {
+    return false;
+  }
   insertTask(newTask);
+  return true;
 }
 
-void Scheduler::scheduleAtFrontOfQueue(void (*callback)(), const char *task_id) {
-  Task *newTask = new CallbackTask(callback, getMillis(), task_id);
-  noInterrupts();
+bool Scheduler::scheduleAtFrontOfQueue(void (*callback)(), const char *task_id) {
+  Task *newTask = new (std::nothrow) CallbackTask(callback, getMillis(), task_id);
+  if (newTask == NULL) {
+    return false;
+  }
+  lock();
   newTask->next = first;
   first = newTask;
-  interrupts();
+  unlock();
+  return true;
 }
 
-void Scheduler::scheduleAtFrontOfQueue(Runnable *runnable, const char *task_id) {
-  Task *newTask = new RunnableTask(runnable, getMillis(), task_id);
-  noInterrupts();
+bool Scheduler::scheduleAtFrontOfQueue(Runnable *runnable, const char *task_id) {
+  Task *newTask = new (std::nothrow) RunnableTask(runnable, getMillis(), task_id);
+  if (newTask == NULL) {
+    return false;
+  }
+  lock();
   newTask->next = first;
   first = newTask;
-  interrupts();
+  unlock();
+  return true;
 }
 
 bool Scheduler::isScheduled(void (*callback)()) const {
-  bool scheduled = false;
-  noInterrupts();
-  Task *currentTask = first;
-  while (currentTask != NULL) {
-    if (currentTask->isCallbackTask && ((CallbackTask*)currentTask)->callback == callback) {
-      scheduled = true;
-      break;
-    }
-    currentTask = currentTask->next;
-  }
-  interrupts();
-  return scheduled;
+  const CallbackTask reference(callback, 0, "");
+  return isTaskScheduled(&reference);
 }
 
 bool Scheduler::isScheduled(Runnable *runnable) const {
+  const RunnableTask reference(runnable, 0, "");
+  return isTaskScheduled(&reference);
+}
+
+bool Scheduler::isTaskScheduled(const Task *reference) const {
   bool scheduled = false;
-  noInterrupts();
-  Task *currentTask = first;
-  while (currentTask != NULL) {
-    if (!currentTask->isCallbackTask && ((RunnableTask*)currentTask)->runnable == runnable) {
+  lock();
+  for (Task *currentTask = first; currentTask != NULL; currentTask = currentTask->next) {
+    if (currentTask->equalCallback(reference)) {
       scheduled = true;
       break;
     }
-    currentTask = currentTask->next;
   }
-  interrupts();
+  unlock();
   return scheduled;
 }
 
 uint64_t Scheduler::getScheduleTimeOfCurrentTask() const {
-  noInterrupts();
+  uint64_t scheduledUptimeMillis = 0;
+  lock();
   if (current != NULL) {
-    return current->scheduledUptimeMillis;
+    scheduledUptimeMillis = current->scheduledUptimeMillis;
   }
-  interrupts();
-  return 0;
+  unlock();
+  return scheduledUptimeMillis;
 }
 
 void Scheduler::removeAllTasks() {
-  noInterrupts();
-  if (first != NULL) {
-    Task *previousTask = NULL;
-    Task *currentTask = first;
-    while (currentTask != NULL) {
-      Task *taskToDelete = currentTask;
-      first = taskToDelete->next;
-      currentTask = taskToDelete->next;
-      delete taskToDelete;
-    }
-  }
-  interrupts();
+  lock();
+  Task *removed = first;
+  first = NULL;
+  unlock();
+
+  destroyList(removed);
 }
 
 void Scheduler::removeCallbacks(void (*callback)()) {
-  noInterrupts();
-  if (first != NULL) {
-    Task *previousTask = NULL;
-    Task *currentTask = first;
-    while (currentTask != NULL) {
-      if (currentTask->isCallbackTask && ((CallbackTask*)currentTask)->callback == callback) {
-        Task *taskToDelete = currentTask;
-        if (previousTask == NULL) {
-          // remove the first task
-          first = taskToDelete->next;
-        } else {
-          previousTask->next = taskToDelete->next;
-        }
-        currentTask = taskToDelete->next;
-        delete taskToDelete;
-      } else {
-        previousTask = currentTask;
-        currentTask = currentTask->next;
-      }
-    }
-  }
-  interrupts();
+  const CallbackTask reference(callback, 0, "");
+  removeMatchingTasks(&reference);
 }
 
 void Scheduler::removeCallbacks(Runnable *runnable) {
-  noInterrupts();
-  if (first != NULL) {
-    Task *previousTask = NULL;
-    Task *currentTask = first;
-    while (currentTask != NULL) {
-      if (!currentTask->isCallbackTask && ((RunnableTask*)currentTask)->runnable == runnable) {
-        Task *taskToDelete = currentTask;
-        if (previousTask == NULL) {
-          // remove the first task
-          first = taskToDelete->next;
-        } else {
-          previousTask->next = taskToDelete->next;
-        }
-        currentTask = taskToDelete->next;
-        delete taskToDelete;
-      } else {
-        previousTask = currentTask;
-        currentTask = currentTask->next;
-      }
-    }
-  }
-  interrupts();
+  const RunnableTask reference(runnable, 0, "");
+  removeMatchingTasks(&reference);
+}
+
+void Scheduler::removeMatchingTasks(const Task *reference) {
+  lock();
+  Task *removed = unlinkMatchingTasks(reference);
+  unlock();
+
+  destroyList(removed);
 }
 
 void Scheduler::acquireNoSleepLock() {
-  noSleepLocksCount++;
+  lock();
+  if (noSleepLocksCount != 255) {
+    noSleepLocksCount++;
+  }
+  // else saturate: wrapping around to 0 would silently allow the CPU to sleep
+  unlock();
 }
 
 void Scheduler::releaseNoSleepLock() {
+  lock();
   if (noSleepLocksCount != 0) {
     noSleepLocksCount--;
   }
+  unlock();
 }
 
 bool Scheduler::doesSleep() const {
+  // single byte read, atomic, no lock required
   return noSleepLocksCount == 0;
 }
 
 void Scheduler::setTaskTimeout(TaskTimeout taskTimeout) {
-  noInterrupts();
+  lock();
   this->taskTimeout = taskTimeout;
-  interrupts();
+  unlock();
 }
 
 // Inserts a new task in the ordered lists of tasks.
 void Scheduler::insertTask(Task *newTask) {
-  noInterrupts();
-  if (first == NULL) {
-    first = newTask;
-  } else {
-    if (first->scheduledUptimeMillis > newTask->scheduledUptimeMillis) {
-      // insert before first
-      newTask->next = first;
-      first = newTask;
-    } else {
-      Task *previousTask = first;
-      while (previousTask->next != NULL
-             && previousTask->next->scheduledUptimeMillis <= newTask->scheduledUptimeMillis) {
-        previousTask = previousTask->next;
-      }
-      // insert after previousTask
-      newTask->next = previousTask->next;
-      previousTask->next = newTask;
-    }
-  }
-  interrupts();
+  lock();
+  insertTaskLocked(newTask);
+  unlock();
 }
 
 // Inserts a new task in the ordered lists of tasks and remove all existing tasks with the same callback
 void Scheduler::insertTaskAndRemoveExisting(Task *newTask) {
-  noInterrupts();
+  lock();
+  // newTask is not in the queue yet so it cannot remove itself
+  Task *removed = unlinkMatchingTasks(newTask);
+  insertTaskLocked(newTask);
+  unlock();
 
-  // remove first if it has the same callback as we insert
-  while (first != NULL && first->equalCallback(newTask)) {
-    deleteTask(first, NULL);
-  }
-  // here first is not equal to the one we insert
-
-  if (first == NULL) {
-    first = newTask;
-  } else {
-    if (first->scheduledUptimeMillis > newTask->scheduledUptimeMillis) {
-      // insert before first
-      newTask->next = first;
-      first = newTask;
-    } else {
-      Task *previousTask = first;
-      while (previousTask->next != NULL
-             && previousTask->next->scheduledUptimeMillis <= newTask->scheduledUptimeMillis) {
-        if (previousTask->next->equalCallback(newTask)) {
-          deleteTask(previousTask->next, previousTask);
-          // previousTask->next was deleted so we keep previousTask
-          // and will check the next previousTask->next on next loop
-        } else {
-          previousTask = previousTask->next;
-        }
-      }
-      // insert after previousTask
-      newTask->next = previousTask->next;
-      previousTask->next = newTask;
-    }
-
-    // delete all existing tasks after the insert one
-    Task *previousTask = newTask;
-    while (previousTask->next != NULL) {
-      if (previousTask->next->equalCallback(newTask)) {
-        deleteTask(previousTask->next, previousTask);
-      } else {
-        previousTask = previousTask->next;
-      }
-    }
-  }
-
-  interrupts();
+  destroyList(removed);
 }
 
-void Scheduler::deleteTask(Task *taskToDelete, Task *previousTask) {
-  if (previousTask == NULL) {
-    // remove the first task
-    first = taskToDelete->next;
+void Scheduler::insertTaskLocked(Task *newTask) {
+  if (first == NULL) {
+    newTask->next = NULL;
+    first = newTask;
+  } else if (first->scheduledUptimeMillis > newTask->scheduledUptimeMillis) {
+    // insert before first
+    newTask->next = first;
+    first = newTask;
   } else {
-    previousTask->next = taskToDelete->next;
+    Task *previousTask = first;
+    while (previousTask->next != NULL
+           && previousTask->next->scheduledUptimeMillis <= newTask->scheduledUptimeMillis) {
+      previousTask = previousTask->next;
+    }
+    // insert after previousTask
+    newTask->next = previousTask->next;
+    previousTask->next = newTask;
   }
-  delete taskToDelete;
+}
+
+// Unlinks every queued task that has the same callback as reference and returns them
+// as a linked list. The caller destroys them outside of the critical section.
+Scheduler::Task *Scheduler::unlinkMatchingTasks(const Task *reference) {
+  Task *removed = NULL;
+  Task *previousTask = NULL;
+  Task *currentTask = first;
+  while (currentTask != NULL) {
+    Task *nextTask = currentTask->next;
+    if (currentTask->equalCallback(reference)) {
+      if (previousTask == NULL) {
+        first = nextTask;
+      } else {
+        previousTask->next = nextTask;
+      }
+      currentTask->next = removed;
+      removed = currentTask;
+    } else {
+      previousTask = currentTask;
+    }
+    currentTask = nextTask;
+  }
+  return removed;
+}
+
+void Scheduler::destroyList(Task *list) {
+  while (list != NULL) {
+    Task *nextTask = list->next;
+    Task::destroy(list);
+    list = nextTask;
+  }
 }
 
 void Scheduler::setupTaskTimeoutIfConfigured() {
-  noInterrupts();
-  if (taskTimeout != NO_SUPERVISION) {
-    taskWdtEnable(taskTimeout);
-#ifdef SUPERVISION_CALLBACK
-    wdtEnableInterrupt();
-#endif
+  lock();
+  const TaskTimeout taskTimeoutLocal = taskTimeout;
+  unlock();
+  if (taskTimeoutLocal != NO_SUPERVISION) {
+    // outside of the critical section, taskWdtEnable() allocates and may block
+    taskWdtEnable(taskTimeoutLocal);
   }
-  interrupts();
 }
 
 bool Scheduler::executeNextIfTime() {
-  noInterrupts();
-  if (first != NULL && first->scheduledUptimeMillis <= getMillis()) {
+  // read the clock outside of the critical section, getMillis() may block
+  const uint64_t nowMillis = getMillis();
+
+  lock();
+  if (first != NULL && first->scheduledUptimeMillis <= nowMillis) {
     current = first;
     first = current->next;
+    current->next = NULL;
   }
-  interrupts();
+  Task *taskToRun = current;
+  unlock();
 
-  if (current != NULL) {
-    taskWdtReset();
-    current->execute();
-    taskWdtReset();
-#ifdef SLEEP_DELAY
-    // use millis() instead of getMillis() because getMillis() may be manipulated by our WTD interrupt.
-    lastTaskFinishedMillis = millis();
-#endif
-    delete current;
-    noInterrupts();
-    current = NULL;
-    interrupts();
-    return true;
-  } else {
+  if (taskToRun == NULL) {
     return false;
   }
+
+  taskWdtReset();
+  taskToRun->execute();
+  taskWdtReset();
+#ifdef SLEEP_DELAY
+  lastTaskFinishedMillis = millis();
+#endif
+  lock();
+  current = NULL;
+  unlock();
+  // clear current before freeing it so getScheduleTimeOfCurrentTask() cannot see a freed task
+  Task::destroy(taskToRun);
+  return true;
 }
 
 void Scheduler::reactivateTaskTimeoutIfRequired() {
-  if (!isWakeupByOtherInterrupt()) {
-    // woken up due to WDT interrupt in case of AVR
-    // always executed for esp
-    noInterrupts();
-    const TaskTimeout taskTimeoutLocal = taskTimeout;
-    interrupts();
-    if (taskTimeoutLocal != NO_SUPERVISION) {
-      // change back to taskTimeout
-      taskWdtReset();
-      taskWdtEnable(taskTimeoutLocal);
-#ifdef SUPERVISION_CALLBACK
-      wdtEnableInterrupt();
-#endif
-    } else {
-      // tasks are not supervised, deactivate WDT
-      taskWdtDisable();
-    }
-  } // else the wd is still running in case of AVR
+  lock();
+  const TaskTimeout taskTimeoutLocal = taskTimeout;
+  unlock();
+  if (taskTimeoutLocal != NO_SUPERVISION) {
+    // change back to taskTimeout
+    taskWdtEnable(taskTimeoutLocal);
+  } else {
+    // tasks are not supervised, deactivate WDT
+    taskWdtDisable();
+  }
 }
 
 void Scheduler::execute() {
