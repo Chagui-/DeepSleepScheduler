@@ -1,120 +1,96 @@
 
-#define ESP32
-#ifdef ESP32
 #include <esp_sleep.h>
-#include <esp32-hal-timer.h>
-#include <soc/rtc.h>
-#elif ESP8266
-#include <limits.h>
-#endif
+#include <esp_timer.h>
+#include <esp_rom_sys.h>
 
 #ifndef LIBCALL_DEEP_SLEEP_SCHEDULER
 // -------------------------------------------------------------------------------------------------
 // Implementation (usuallly in CPP file)
 // -------------------------------------------------------------------------------------------------
-#define ESP8266_MAX_DELAY_TIME_WDT_MS 7500
 void Scheduler::init() {}
 
 void Scheduler::setBeforeSleepCallback(void (*before_sleep_callback)(Scheduler::SleepMethod sleep_method, uint64_t sleep_duration)) {
   this->before_sleep_callback = before_sleep_callback;
 }
 
-#ifdef ESP32
-// -------------------------------------------------------------------------------------------------
-extern "C"
-{
-  #include <esp_clk.h>
+esp_sleep_wakeup_cause_t Scheduler::getLastWakeupCause() const {
+  return last_wakeup_cause;
 }
 
+/**
+   Returns the system time in milliseconds. ESP-IDF keeps this running across deep sleep,
+   so schedules survive a deep sleep restart as long as they were persisted (see
+   setBeforeSleepCallback()).
+
+   NOTE: this is wall clock time. Calling settimeofday() (which ESP32Time::setTime() and
+   NTP do) moves the epoch under the scheduler, and every already queued
+   scheduledUptimeMillis shifts by the same amount. Sync the clock before scheduling,
+   or reschedule everything afterwards.
+*/
 uint64_t Scheduler::getMillis() const {
-    struct timeval tv;
-    gettimeofday(&tv, NULL);
-    return ((int64_t)tv.tv_sec)*1000+((int64_t)tv.tv_usec)/1000;
-  // return rtc_time_slowclk_to_us(rtc_time_get(), esp_clk_slowclk_cal_get()) / 1000;
+  struct timeval tv;
+  gettimeofday(&tv, NULL);
+  return ((uint64_t)tv.tv_sec) * 1000 + ((uint64_t)tv.tv_usec) / 1000;
 }
 
-void IRAM_ATTR Scheduler::isrWatchdogExpiredStatic() {
+// -------------------------------------------------------------------------------------------------
+// Task timeout supervision
+// -------------------------------------------------------------------------------------------------
+void Scheduler::taskTimeoutCallbackStatic(void *arg) {
+  (void)arg;
 #ifdef SUPERVISION_CALLBACK
   if (supervisionCallbackRunnable != NULL) {
-    // No need to supervise this call as this interrupt has a time limit.
-    // When it expires, the system is restarted.
+    // Dispatched from the esp_timer task and not from an interrupt, so unlike before
+    // delay() and flash access (Serial, SD, ...) are allowed in run().
     supervisionCallbackRunnable->run();
   }
 #endif
 
-  ets_printf("Watchdog abort by DeepSleepScheduler\n");
+  esp_rom_printf("Task timeout abort by DeepSleepScheduler\n");
   ESP_ERROR_CHECK(ESP_ERR_TIMEOUT);
 }
 
-/**
-   Interrupt service routine called when the timer expires.
-*/
-void IRAM_ATTR isrWatchdogExpired() {
-  Scheduler::isrWatchdogExpiredStatic();
-}
-
 void Scheduler::taskWdtEnable(const uint8_t value) {
-  if (value != NO_SUPERVISION) {
-    const uint64_t durationMs = wdtTimeoutToDurationMs(value);
-    if (timer == NULL) {
-      // div 80
-      timer = timerBegin(ESP32_TASK_WDT_TIMER_NUMBER, 80, true);
-      timerAttachInterrupt(timer, &isrWatchdogExpired, true);
-    }
-    //set time in us
-    timerAlarmWrite(timer, durationMs * 1000, false);
-    //enable interrupt
-    //only works after taskWdtDisable() if yield() is done before
-    yield();
-    timerAlarmEnable(timer);
-  } else {
+  if (value == NO_SUPERVISION) {
     taskWdtDisable();
+    return;
   }
+  if (task_timeout_timer == NULL) {
+    esp_timer_create_args_t args = {};
+    args.callback = &Scheduler::taskTimeoutCallbackStatic;
+    args.arg = this;
+    args.dispatch_method = ESP_TIMER_TASK;
+    args.name = "dss_task_timeout";
+    if (esp_timer_create(&args, &task_timeout_timer) != ESP_OK) {
+      task_timeout_timer = NULL;
+      task_timeout_duration_ms = 0;
+      return;
+    }
+  }
+  task_timeout_duration_ms = wdtTimeoutToDurationMs(value);
+  taskWdtReset();
 }
 
 void Scheduler::taskWdtDisable() {
-  if (timer != NULL) {
-    //disable interrupt
-    timerAlarmDisable(timer);
-    timerDetachInterrupt(timer);
-    timerEnd(timer);
-    timer = NULL;
+  task_timeout_duration_ms = 0;
+  if (task_timeout_timer != NULL) {
+    // keep the handle allocated, taskWdtEnable() re-arms it without allocating again
+    esp_timer_stop(task_timeout_timer);
   }
 }
 
 void Scheduler::taskWdtReset() {
-  //reset timer (feed watchdog)
-  if (timer != NULL) {
-    timerWrite(timer, 0);
+  if (task_timeout_timer != NULL && task_timeout_duration_ms != 0) {
+    // esp_timer_stop() returns ESP_ERR_INVALID_STATE when not running, which is fine here
+    esp_timer_stop(task_timeout_timer);
+    esp_timer_start_once(task_timeout_timer, task_timeout_duration_ms * 1000ULL);
   }
 }
-
-#elif ESP8266
-// -------------------------------------------------------------------------------------------------
-uint64_t Scheduler::getMillis() const {
-  // on ESP8266 we do not support sleep, so millis() stays correct.
-  return millis();
-}
-
-void Scheduler::taskWdtEnable(const uint8_t value) {
-  const uint64_t durationMs = wdtTimeoutToDurationMs(value);
-  ESP.wdtEnable(durationMs);
-}
-
-void Scheduler::taskWdtDisable() {
-  ESP.wdtDisable();
-}
-
-void Scheduler::taskWdtReset() {
-  ESP.wdtFeed();
-}
-#endif
-// -------------------------------------------------------------------------------------------------
 
 inline uint64_t Scheduler::wdtTimeoutToDurationMs(const uint8_t value) {
   uint64_t durationMs;
   switch (value) {
-    case TIMEOUT_15Ms: {
+    case TIMEOUT_15MS: {
         durationMs = 15;
         break;
       }
@@ -162,150 +138,136 @@ inline uint64_t Scheduler::wdtTimeoutToDurationMs(const uint8_t value) {
   return durationMs;
 }
 
+// -------------------------------------------------------------------------------------------------
+// Sleep
+// -------------------------------------------------------------------------------------------------
 void Scheduler::sleepIfRequired() {
-  noInterrupts();
-  bool queueEmpty = first == NULL;
-  interrupts();
-  SleepMode sleepMode = IDLE;
-  if (!queueEmpty) {
-    sleepMode = evaluateSleepMode();
-  } else {
-    // nothing in the queue
-    if (doesSleep()
-#ifdef SLEEP_DELAY
-        && millis() >= lastTaskFinishedMillis + SLEEP_DELAY
-#endif
-       ) {
-      sleepMode = SLEEP;
-    } else {
-      sleepMode = IDLE;
-    }
+  uint64_t maxWaitTimeMillis = 0;
+  bool queueEmpty = false;
+  const SleepMode sleepMode = evaluateSleepMode(maxWaitTimeMillis, queueEmpty);
+
+  if (sleepMode == NO_SLEEP) {
+    return;
   }
-  if (sleepMode != NO_SLEEP) {
+
 #ifdef AWAKE_INDICATION_PIN
-    digitalWrite(AWAKE_INDICATION_PIN, LOW);
+  digitalWrite(AWAKE_INDICATION_PIN, LOW);
 #endif
-    if (sleepMode == SLEEP) {
-      taskWdtDisable();
-      noInterrupts();
-      uint64_t currentSchedulerMillis = getMillis();
-
-      uint64_t firstScheduledUptimeMillis = 0;
-      if (first != NULL) {
-        firstScheduledUptimeMillis = first->scheduledUptimeMillis;
-      }
-
-      uint64_t maxWaitTimeMillis = 0;
-      if (firstScheduledUptimeMillis > currentSchedulerMillis) {
-        maxWaitTimeMillis = firstScheduledUptimeMillis - currentSchedulerMillis;
-      }
-      interrupts();
-
-      sleep(maxWaitTimeMillis, queueEmpty);
-    } else { // IDLE
-      yield();
-    }
-    // THE PROGRAM CONTINUES FROM HERE AFTER WAKING UP
-#ifdef AWAKE_INDICATION_PIN
-    digitalWrite(AWAKE_INDICATION_PIN, HIGH);
-#endif
+  if (sleepMode == SLEEP) {
+    taskWdtDisable();
+    sleep(maxWaitTimeMillis, queueEmpty);
+  } else { // IDLE
+    // delay() and not yield(): yield() only switches to tasks of the same or higher
+    // priority, so the FreeRTOS idle task never runs and the task watchdog trips on
+    // IDLE0/IDLE1 after a few seconds of waiting. delay() also stops the busy loop
+    // from burning power at full clock.
+    delay(1);
   }
+  // THE PROGRAM CONTINUES FROM HERE AFTER WAKING UP
+#ifdef AWAKE_INDICATION_PIN
+  digitalWrite(AWAKE_INDICATION_PIN, HIGH);
+#endif
 }
 
-inline Scheduler::SleepMode Scheduler::evaluateSleepMode() {
-  noInterrupts();
-  uint64_t currentSchedulerMillis = getMillis();
+/**
+   Decides how to wait for the next task. Also returns how long to wait
+   (maxWaitTimeMillis, 0 for an unlimited wait) and whether the queue is empty, so that
+   sleepIfRequired() does not have to look at the queue a second time.
+*/
+inline Scheduler::SleepMode Scheduler::evaluateSleepMode(uint64_t &maxWaitTimeMillis, bool &queueEmpty) {
+  // read the clock outside of the critical section, getMillis() may block
+  const uint64_t currentSchedulerMillis = getMillis();
 
-  uint64_t firstScheduledUptimeMillis = 0;
-  if (first != NULL) {
-    firstScheduledUptimeMillis = first->scheduledUptimeMillis;
+  lock();
+  queueEmpty = first == NULL;
+  const uint64_t firstScheduledUptimeMillis = queueEmpty ? 0 : first->scheduledUptimeMillis;
+  unlock();
+
+  maxWaitTimeMillis = 0;
+
+  const bool sleepDelayElapsed =
+#ifdef SLEEP_DELAY
+    millis() >= lastTaskFinishedMillis + SLEEP_DELAY;
+#else
+    true;
+#endif
+
+  if (queueEmpty) {
+    // nothing to wait for, sleep until an external wake up source fires
+    return (doesSleep() && sleepDelayElapsed) ? SLEEP : IDLE;
   }
-  interrupts();
 
-  SleepMode sleepMode = NO_SLEEP;
-  uint64_t maxWaitTimeMillis = 0;
   if (firstScheduledUptimeMillis > currentSchedulerMillis) {
     maxWaitTimeMillis = firstScheduledUptimeMillis - currentSchedulerMillis;
   }
-
   if (maxWaitTimeMillis == 0) {
-    sleepMode = NO_SLEEP;
-  } else if (!doesSleep() || maxWaitTimeMillis < BUFFER_TIME
-#ifdef SLEEP_DELAY
-             || millis() < lastTaskFinishedMillis + SLEEP_DELAY
-#endif
-            ) {
-    // use IDLE for values less then BUFFER_TIME
-    sleepMode = IDLE;
-  } else {
-    sleepMode = SLEEP;
+    // the first task is due, run it instead of sleeping
+    return NO_SLEEP;
   }
-  return sleepMode;
+  if (!doesSleep() || maxWaitTimeMillis < BUFFER_TIME_MS || !sleepDelayElapsed) {
+    // use IDLE for values less than BUFFER_TIME_MS
+    return IDLE;
+  }
+  return SLEEP;
 }
 
-#ifdef ESP32
-// -------------------------------------------------------------------------------------------------
+inline void Scheduler::notifyBeforeSleep(SleepMethod sleepMethod, uint64_t durationMs) {
+  if (before_sleep_callback != NULL) {
+    before_sleep_callback(sleepMethod, durationMs);
+  }
+  // pending serial output is lost otherwise
+  Serial.flush();
+}
+
+inline void Scheduler::startLightSleep() {
+  const esp_err_t result = esp_light_sleep_start();
+  last_wakeup_cause = esp_sleep_get_wakeup_cause();
+  if (result != ESP_OK) {
+    // Light sleep was rejected, e.g. because a wake up source is already pending.
+    // Fall back to a short delay so that we do not spin at full power.
+    delay(1);
+  }
+}
+
+/**
+   Waits durationMs milliseconds, or until an external wake up source fires when
+   durationMs is 0 and the queue is empty.
+
+   Sleeps longer than DEEP_SLEEP_THRESHOLD_MS use deep sleep and DO NOT RETURN: the chip
+   restarts and runs setup() again. Persist whatever you need in the callback set by
+   setBeforeSleepCallback(). Shorter sleeps use light sleep and return normally, in that
+   case getLastWakeupCause() tells you what woke the CPU up.
+*/
 void Scheduler::sleep(uint64_t durationMs, bool queueEmpty) {
-  bool timerWakeup;
-  if (durationMs > 0) {
-    esp_sleep_enable_timer_wakeup(durationMs * 1000L);
-    timerWakeup = true;
-  } else if (queueEmpty) {
+  if (queueEmpty && durationMs == 0) {
+    // Nothing in the queue: wait for an external wake up source only (e.g. one
+    // configured with esp_sleep_enable_ext0_wakeup()), no timer is armed.
 #ifdef ESP_DEEP_SLEEP_FOR_INFINITE_SLEEP
+    notifyBeforeSleep(DEEP_SLEEP, 0);
     esp_deep_sleep_start(); // does not return
+#else
+    // Light sleep keeps the program state but draws roughly 100x more current than
+    // deep sleep. Define ESP_DEEP_SLEEP_FOR_INFINITE_SLEEP on battery powered devices.
+    notifyBeforeSleep(LIGHT_SLEEP, 0);
+    startLightSleep();
 #endif
-    timerWakeup = false;
-  } else {
-    // should not happen
-    esp_sleep_enable_timer_wakeup(1);
-    timerWakeup = true;
+    return;
   }
 
-
-  // if the sleep time is high enough, use deep sleep, else use light sleep
-  if (durationMs > 10000L)
-  {
-    // call callback if defined
-    if (before_sleep_callback) {
-      before_sleep_callback(SleepMethod::DEEP_SLEEP, durationMs);
-    }
-    esp_sleep_enable_timer_wakeup(durationMs * 1000L);
-    esp_deep_sleep_start();
-  } else {
-    // call callback if defined
-    if (before_sleep_callback) {
-      before_sleep_callback(SleepMethod::LIGHT_SLEEP, durationMs);
-    }
-    esp_light_sleep_start();
+  if (durationMs > DEEP_SLEEP_THRESHOLD_MS) {
+    notifyBeforeSleep(DEEP_SLEEP, durationMs);
+    // Arm the wake up timer after the callback so that the time the callback takes is
+    // not added on top of durationMs.
+    esp_sleep_enable_timer_wakeup(durationMs * 1000ULL);
+    esp_deep_sleep_start(); // does not return, the chip restarts on wake up
+    return;
   }
 
-  if (timerWakeup) {
-    esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_TIMER); // huh?
-  }
+  notifyBeforeSleep(LIGHT_SLEEP, durationMs);
+  esp_sleep_enable_timer_wakeup(durationMs * 1000ULL);
+  startLightSleep();
+  // do not leave the timer armed for the next sleep, which may be an unlimited one
+  esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_TIMER);
 }
-#elif ESP8266
-// -------------------------------------------------------------------------------------------------
-void Scheduler::sleep(uint64_t durationMs, bool queueEmpty) {
-#ifdef ESP_DEEP_SLEEP_FOR_INFINITE_SLEEP
-  if (queueEmpty) {
-    ESP.deepSleep(0); // does not return
-  }
-#endif
-
-  if (durationMs > ESP8266_MAX_DELAY_TIME_MS) {
-    durationMs = ESP8266_MAX_DELAY_TIME_MS;
-  }
-
-  // call callback if defined
-  if (before_sleep_callback) {
-    before_sleep_callback(SleepMethod::ACTIVE, durationMs);
-  }
-
-  delay(durationMs);
-  ESP.wdtFeed();
-}
-#endif
-// -------------------------------------------------------------------------------------------------
 
 #endif // #ifndef LIBCALL_DEEP_SLEEP_SCHEDULER
-

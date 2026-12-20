@@ -1,7 +1,4 @@
 
-#ifdef ESP32
+#include <freertos/FreeRTOS.h>
 #include <esp_sleep.h>
-#elif ESP8266
-#include <limits.h>
-#endif
-
+#include <esp_timer.h>

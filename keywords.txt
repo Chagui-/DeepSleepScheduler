@@ -8,6 +8,8 @@
 
 scheduler	KEYWORD1
 Runnable	KEYWORD1
+Scheduler	KEYWORD1
+SleepMethod	KEYWORD1
 TaskTimeout	KEYWORD1
 
 #######################################
@@ -23,6 +25,7 @@ scheduleAtFrontOfQueue	KEYWORD2
 isScheduled	KEYWORD2
 getScheduleTimeOfCurrentTask	KEYWORD2
 removeCallbacks	KEYWORD2
+removeAllTasks	KEYWORD2
 acquireNoSleepLock	KEYWORD2
 releaseNoSleepLock	KEYWORD2
 doesSleep	KEYWORD2
@@ -30,13 +33,16 @@ setTaskTimeout	KEYWORD2
 getMillis	KEYWORD2
 setSupervisionCallback	KEYWORD2
 taskWdtReset	KEYWORD2
+setBeforeSleepCallback	KEYWORD2
+getLastWakeupCause	KEYWORD2
+getTaskQueue	KEYWORD2
 execute	KEYWORD2
 
 #######################################
 # Constants (LITERAL1)
 #######################################
 
-TIMEOUT_15Ms	LITERAL1
+TIMEOUT_15MS	LITERAL1
 TIMEOUT_30MS	LITERAL1
 TIMEOUT_60MS	LITERAL1
 TIMEOUT_120MS	LITERAL1
@@ -47,3 +53,5 @@ TIMEOUT_2S	LITERAL1
 TIMEOUT_4S	LITERAL1
 TIMEOUT_8S	LITERAL1
 NO_SUPERVISION	LITERAL1
+LIGHT_SLEEP	LITERAL1
+DEEP_SLEEP	LITERAL1
